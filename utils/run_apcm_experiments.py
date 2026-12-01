@@ -131,8 +131,33 @@ for _base in ('GTR-FD5L1', 'APCM-FD5L1', 'APCM-CE-FD5L1'):
     VARIANTS[_base + '-FC-EMA'] = VARIANTS[_base] + ' --future_cycle 1 --ema_decay 0.999'
 
 
+# Warm-started staged training (suffix -WS): start from the trained
+# GTR-FD5L1 checkpoint of the same dataset, horizon and seed, train only the
+# APCM branch for 3 epochs, then the whole model with the base at 0.1x the
+# learning rate.  The warm-started model is the first checkpoint candidate, so
+# the selected model never has a higher validation MSE than GTR-FD5L1.
+WARM_BASE = 'GTR-FD5L1'
+for _base in ('APCM-FD5L1', 'APCM-VC-FD5L1'):
+    VARIANTS[_base + '-WS'] = (VARIANTS[_base] +
+                               ' --init_from auto --freeze_base_epochs 3 --base_lr_scale 0.1')
+
+
 def job_key(dataset, horizon, variant, seed):
     return '{}_{}_{}_s{}'.format(dataset, horizon, variant, seed)
+
+
+def checkpoint_path(dataset, horizon, variant, seed):
+    """Checkpoint written by run.py for one job, relative to ROOT."""
+    cfg = DATA[dataset]
+    model = re.search(r'--model (\S+)', VARIANTS[variant]).group(1)
+    setting = 'APCM_MSESEL_{}_{}_{}_ftM_sl96_pl{}_cycle{}_seed{}'.format(
+        job_key(dataset, horizon, variant, seed), model, cfg['data'], horizon,
+        cfg['cycle'], seed)
+    return os.path.join('checkpoints', setting, 'checkpoint.pth')
+
+
+def needs_warm_base(variant):
+    return '--init_from auto' in VARIANTS[variant]
 
 
 def parse_run_output(output):
@@ -146,13 +171,19 @@ def parse_run_output(output):
     if not test_metrics or not selected_validation:
         return None
     best_vali_loss, best_vali_mse, best_vali_mae = map(float, selected_validation[-1])
-    return {
+    parsed = {
         'mse': float(test_metrics[-1][0]),
         'mae': float(test_metrics[-1][1]),
         'best_vali_loss': best_vali_loss,
         'best_vali_mse': best_vali_mse,
         'best_vali_mae': best_vali_mae,
     }
+    # Validation MSE of the warm-started model before any update (equals the
+    # baseline it was loaded from).
+    warm = re.findall(r'Warm start \| Vali Loss: [\d.eE+-]+ Vali MSE: ([\d.eE+-]+)', output)
+    if warm:
+        parsed['init_vali_mse'] = float(warm[-1])
+    return parsed
 
 
 def completed_keys():
@@ -199,6 +230,12 @@ def build_jobs(stage, only, variants, seeds=None, pred_lens=None):
 def run_one(dataset, horizon, variant, seed, threads):
     cfg = DATA[dataset]
     key = job_key(dataset, horizon, variant, seed)
+    model_args = VARIANTS[variant]
+    if needs_warm_base(variant):
+        base = checkpoint_path(dataset, horizon, WARM_BASE, seed)
+        if not os.path.exists(os.path.join(ROOT, base)):
+            raise FileNotFoundError(base)
+        model_args = model_args.replace('--init_from auto', '--init_from ' + base.replace(os.sep, '/'))
     args = (
         '-u run.py --is_training 1 --root_path ./dataset/ --data_path {path} '
         '--model_id APCM_MSESEL_{key} --data {data} --features M --seq_len 96 '
@@ -206,7 +243,7 @@ def run_one(dataset, horizon, variant, seed, threads):
         '--itr 1 --random_seed {seed} --num_workers 0'
     ).format(path=cfg['path'], key=key, data=cfg['data'], horizon=horizon,
              enc=cfg['enc'], cycle=cfg['cycle'], extra=cfg['extra'],
-             model_args=VARIANTS[variant], seed=seed)
+             model_args=model_args, seed=seed)
 
     env = dict(os.environ, OMP_NUM_THREADS=str(threads),
                MKL_NUM_THREADS=str(threads), PYTHONIOENCODING='utf-8')
@@ -255,13 +292,34 @@ def main():
     jobs = [job for job in jobs if job_key(*job) not in done]
     print('{} jobs to run (results are resumable)'.format(len(jobs)), flush=True)
 
+    def record(result):
+        with open(os.path.join(OUT, 'runs.jsonl'), 'a', encoding='utf-8', newline='') as handle:
+            handle.write(json.dumps(result) + '\n')
+        done.add(result['key'])
+
     for index, job in enumerate(jobs, 1):
+        dataset, horizon, variant, seed = job
+        if needs_warm_base(variant) and not os.path.exists(
+                os.path.join(ROOT, checkpoint_path(dataset, horizon, WARM_BASE, seed))):
+            # The warm start needs the trained baseline checkpoint: train it
+            # first.  A retrain may differ slightly from an earlier recorded
+            # run, so it is recorded under its own key; the paired comparison
+            # must use the baseline the warm start actually loaded.
+            print('[{}/{}] training missing {} checkpoint first'.format(
+                index, len(jobs), WARM_BASE), flush=True)
+            base_key, base_result = run_one(dataset, horizon, WARM_BASE, seed, args.threads)
+            if base_result is None:
+                print('[{}/{}] FAILED {} (see log)'.format(index, len(jobs), base_key), flush=True)
+                continue
+            if base_key in done:
+                base_result['key'] = base_key + '_ckpt'
+                base_result['variant'] = WARM_BASE + '-ckpt'
+            record(base_result)
         key, result = run_one(*job, args.threads)
         if result is None:
             print('[{}/{}] FAILED {} (see log)'.format(index, len(jobs), key), flush=True)
             continue
-        with open(os.path.join(OUT, 'runs.jsonl'), 'a', encoding='utf-8', newline='') as handle:
-            handle.write(json.dumps(result) + '\n')
+        record(result)
         print('[{}/{}] {} mse={:.4f} mae={:.4f}'.format(
             index, len(jobs), key, result['mse'], result['mae']), flush=True)
 

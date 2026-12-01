@@ -267,3 +267,31 @@ Tiêu chí chốt trước khi chạy: APCM-VC-FD5L1 phải có MSE trung bình 
 thấp hơn GTR-FD5L1 cùng seed trên đa số trong 5 bộ ít kênh. Đạt thì chạy thêm
 seed 2025, 2026 rồi mới đưa vào bài. Không cần chạy lại các bộ nhiều kênh vì ở
 đó mô hình trùng với APCM gốc.
+
+## 10. Khởi tạo từ GTR-FD5L1 và train theo giai đoạn (02/12/2026)
+
+Khi train chung từ đầu, nhánh APCM có thể làm nhiễu việc học của phần GTR, nên
+trên ETT APCM-FD5L1 thua GTR-FD5L1 khoảng 1%. Biến thể `-WS`:
+
+1. Nạp checkpoint GTR-FD5L1 đã train của cùng bộ, horizon, seed (`--init_from`).
+   Nhánh APCM vẫn khởi tạo bằng 0 nên mô hình lúc đầu đúng bằng GTR-FD5L1.
+2. Mô hình khởi tạo này là checkpoint ứng viên đầu tiên của early stopping, nên
+   mô hình được chọn **không bao giờ có validation MSE cao hơn GTR-FD5L1**
+   (dòng `Warm start | Vali MSE` trong log, trường `init_vali_mse` trong kết quả).
+3. 3 epoch đầu chỉ train nhánh APCM (`--freeze_base_epochs 3`); sau đó train cả
+   mô hình, phần GTR với learning rate bằng 0.1 lần (`--base_lr_scale 0.1`).
+
+Cấu hình này chốt trước, dùng chung cho mọi bộ. Runner tự tìm checkpoint
+`checkpoints/APCM_MSESEL_<bộ>_<horizon>_GTR-FD5L1_s<seed>_GTR_.../checkpoint.pth`;
+nếu thiếu thì train GTR-FD5L1 trước (kết quả train lại ghi với variant
+`GTR-FD5L1-ckpt` nếu đã có kết quả cũ, để so sánh đúng cặp).
+
+```powershell
+python -m pytest tests -q
+python utils/run_apcm_experiments.py --stage full --only ETTh1,ETTh2,ETTm1,ETTm2 --variants APCM-VC-FD5L1-WS --seeds 2024
+```
+
+Tiêu chí chốt trước: APCM-VC-FD5L1-WS có MSE trung bình 4 horizon thấp hơn
+GTR-FD5L1 (cùng checkpoint gốc) trên ít nhất 3/4 bộ ETT. Đạt thì chạy 3 seed,
+rồi chạy cùng cấu hình cho mọi bộ còn lại (Solar, Traffic, PEMS) vì cách train
+thay đổi so với APCM gốc.

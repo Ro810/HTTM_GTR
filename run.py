@@ -76,6 +76,13 @@ parser.add_argument('--apcm_components', type=int, default=0,
                     help='GTRAPCM component-level mixing: 0 = off; M > 0 = split every channel '
                          'into M frequency bands and mix the band signals; -1 = automatic, '
                          'M = min(4, ceil(64 / C)), so datasets with 64+ channels keep plain APCM')
+parser.add_argument('--init_from', type=str, default='',
+                    help='warm start: checkpoint of a trained baseline (e.g. GTR) loaded into the shared '
+                         'parameters; it is also the first checkpoint candidate for early stopping')
+parser.add_argument('--freeze_base_epochs', type=int, default=0,
+                    help='staged training: keep every non-APCM parameter fixed for the first N epochs')
+parser.add_argument('--base_lr_scale', type=float, default=1.0,
+                    help='staged training: learning-rate factor for non-APCM parameters after the freeze')
 parser.add_argument('--chan_emb', type=int, default=0,
                     help='GTRAPCM: learnable per-channel embedding added to the d_model features (APCM-CE, 1/0)')
 parser.add_argument('--future_cycle', type=int, default=0,

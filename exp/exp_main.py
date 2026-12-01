@@ -57,8 +57,62 @@ class Exp_Main(Exp_Basic):
         return data_set, data_loader
 
     def _select_optimizer(self):
-        model_optim = optim.Adam(self.model.parameters(), lr=self.args.learning_rate)
-        return model_optim
+        if not self._staged_training():
+            return optim.Adam(self.model.parameters(), lr=self.args.learning_rate)
+        # Staged fine-tuning: the APCM branch follows the schedule, the
+        # warm-started base runs at 'lr_scale' times it (0 while frozen).
+        branch, base = [], []
+        for name, param in self.model.named_parameters():
+            (branch if self._is_branch_param(name) else base).append(param)
+        if not branch:
+            raise ValueError('staged training needs a model with an APCM branch')
+        if self.args.lradj == 'TST':
+            raise ValueError('staged training does not support --lradj TST (OneCycleLR)')
+        return optim.Adam([
+            {'params': branch, 'lr_scale': 1.0},
+            {'params': base, 'lr_scale': 1.0, 'is_base': True},
+        ], lr=self.args.learning_rate)
+
+    def _staged_training(self):
+        return (getattr(self.args, 'freeze_base_epochs', 0) > 0
+                or getattr(self.args, 'base_lr_scale', 1.0) != 1.0)
+
+    @staticmethod
+    def _is_branch_param(name):
+        return name.startswith('APCM.') or name.startswith('module.APCM.')
+
+    def _set_base_lr(self, optimizer, epoch):
+        """Freeze the base for the first epochs, then scale its learning rate."""
+        if not self._staged_training():
+            return
+        scale = 0.0 if epoch < self.args.freeze_base_epochs else self.args.base_lr_scale
+        branch_lr = optimizer.param_groups[0]['lr']
+        for group in optimizer.param_groups:
+            if group.get('is_base'):
+                if group['lr_scale'] != scale:
+                    print('Base parameters: learning-rate scale {} from epoch {}'.format(
+                        scale, epoch + 1))
+                group['lr_scale'] = scale
+                group['lr'] = branch_lr * scale
+
+    def _warm_start(self):
+        """Load a trained baseline checkpoint into the shared parameters.
+
+        Every checkpoint key must exist in the model, and every model key the
+        checkpoint lacks must belong to the APCM branch, so the warm-started
+        model reproduces the baseline exactly while the zero-initialized branch
+        is still off.
+        """
+        state = torch.load(self.args.init_from, map_location=self.device)
+        result = self.model.load_state_dict(state, strict=False)
+        if result.unexpected_keys:
+            raise ValueError('checkpoint keys missing from the model: {}'.format(
+                result.unexpected_keys))
+        foreign = [key for key in result.missing_keys if not self._is_branch_param(key)]
+        if foreign:
+            raise ValueError('model keys not covered by the checkpoint: {}'.format(foreign))
+        print('Warm start from {} ({} branch tensors left at their initialization)'.format(
+            self.args.init_from, len(result.missing_keys)))
 
     def _select_criterion(self):
         # Default (--loss mse --loss_freq 0) is exactly the author's nn.MSELoss().
@@ -154,9 +208,19 @@ class Exp_Main(Exp_Basic):
         ema_decay = getattr(self.args, 'ema_decay', 0.0)
         ema = ModelEMA(self.model, ema_decay) if ema_decay > 0 else None
 
+        if getattr(self.args, 'init_from', ''):
+            self._warm_start()
+            # The warm-started model is the first checkpoint candidate, so the
+            # selected model never has a higher validation MSE than the baseline.
+            init_metrics = self.vali(vali_data, vali_loader, criterion)
+            print("Warm start | Vali Loss: {0:.7f} Vali MSE: {1:.7f} Vali MAE: {2:.7f}".format(
+                init_metrics['loss'], init_metrics['mse'], init_metrics['mae']))
+            early_stopping(init_metrics['mse'], self.model, path)
+
         for epoch in range(self.args.train_epochs):
             iter_count = 0
             train_loss = []
+            self._set_base_lr(model_optim, epoch)
 
             self.model.train()
             epoch_time = time.time()

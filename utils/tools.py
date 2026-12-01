@@ -35,7 +35,9 @@ def adjust_learning_rate(optimizer, scheduler, epoch, args, printout=True):
     if epoch in lr_adjust.keys():
         lr = lr_adjust[epoch]
         for param_group in optimizer.param_groups:
-            param_group['lr'] = lr
+            # A group may run at a fixed fraction of the schedule (warm-started
+            # base parameters); groups without 'lr_scale' follow it exactly.
+            param_group['lr'] = lr * param_group.get('lr_scale', 1.0)
         if printout: print('Updating learning rate to {}'.format(lr))
 
 
