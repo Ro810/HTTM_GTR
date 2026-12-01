@@ -210,6 +210,91 @@ def test_mix_time_receives_gradient_once_mixing_is_active():
             assert grad is not None and torch.isfinite(grad).all() and grad.abs().sum() > 0
 
 
+def test_component_rule_is_shared_by_all_datasets():
+    rule = GTRAPCM.resolve_components
+    # ETT (7), Weather (21): four bands; Solar (137), PEMS, Traffic: plain APCM.
+    assert [rule(-1, c) for c in (7, 21, 137, 170, 862, 883)] == [4, 4, 1, 1, 1, 1]
+    assert rule(0, 7) == 1 and rule(3, 7) == 3
+
+
+def test_components_sum_back_to_the_input():
+    x = torch.randn(2, 5, 96, dtype=torch.float64)
+    edges = GTRAPCM.band_edges(96, 4)
+    assert edges[0] == 0 and edges[-1] == 49 and len(edges) == 5
+    parts = GTRAPCM.split_components(x, edges)
+    assert parts.shape == (2, 5, 4, 96)
+    torch.testing.assert_close(parts.sum(dim=2), x, rtol=0, atol=1e-10)
+
+
+def test_components_start_exactly_at_gtr():
+    cfg = configs(apcm_components=-1)
+    torch.manual_seed(21)
+    baseline = GTR.Model(configs()).eval()
+    torch.manual_seed(21)
+    plain = GTRAPCM.Model(configs()).eval()
+    torch.manual_seed(21)
+    model = GTRAPCM.Model(cfg).eval()
+    assert model.APCM.band_emb is not None
+
+    plain_state = plain.state_dict()
+    for name, value in model.state_dict().items():
+        if name in plain_state:
+            torch.testing.assert_close(value, plain_state[name], rtol=0, atol=0)
+
+    x = torch.randn(3, cfg.seq_len, cfg.enc_in)
+    cycle_index = torch.tensor([1, 4, 9])
+    with torch.no_grad():
+        torch.testing.assert_close(model(x, cycle_index), baseline(x, cycle_index),
+                                   rtol=0, atol=0)
+
+
+def test_components_auto_is_plain_apcm_on_many_channels():
+    torch.manual_seed(3)
+    plain = GTRAPCM.Model(configs(enc_in=70)).eval()
+    torch.manual_seed(3)
+    auto = GTRAPCM.Model(configs(enc_in=70, apcm_components=-1)).eval()
+    assert auto.APCM.band_emb is None
+    with torch.no_grad():
+        plain.APCM.patch_decoder.weight.normal_(std=0.1)
+    auto.load_state_dict(plain.state_dict())
+    x = torch.randn(2, 24, 70)
+    cycle_index = torch.tensor([0, 5])
+    with torch.no_grad():
+        torch.testing.assert_close(auto(x, cycle_index), plain(x, cycle_index),
+                                   rtol=0, atol=0)
+
+
+def test_components_are_channel_permutation_equivariant():
+    cfg = configs(apcm_components=-1)
+    mixer = GTRAPCM.Model(cfg).APCM.eval()
+    with torch.no_grad():
+        mixer.patch_decoder.weight.normal_(std=0.1)
+    x = torch.randn(2, cfg.enc_in, cfg.seq_len)
+    perm = torch.randperm(cfg.enc_in)
+    with torch.no_grad():
+        torch.testing.assert_close(mixer(x[:, perm]), mixer(x)[:, perm],
+                                   rtol=1e-5, atol=1e-6)
+
+
+def test_components_receive_gradient_once_mixing_is_active():
+    cfg = configs(apcm_components=-1)
+    model = GTRAPCM.Model(cfg).train()
+    with torch.no_grad():
+        model.APCM.patch_decoder.weight.normal_(std=0.1)
+    x = torch.randn(2, cfg.seq_len, cfg.enc_in)
+    model(x, torch.tensor([0, 4])).square().mean().backward()
+    grad = model.APCM.band_emb.grad
+    assert grad is not None and torch.isfinite(grad).all() and grad.abs().sum() > 0
+
+
+def test_components_reject_node_embedding():
+    try:
+        GTRAPCM.Model(configs(apcm_components=-1, apcm_node_emb=1))
+    except ValueError:
+        return
+    raise AssertionError('expected a ValueError for components with node_emb')
+
+
 def test_default_loss_matches_author_mse():
     import torch.nn as nn
     from utils.losses import ForecastLoss

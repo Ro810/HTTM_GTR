@@ -96,12 +96,16 @@ _EXTRA = {
     'CT-FD5L1': '--apcm_mix_time 1 --loss mae --loss_freq 0.5',
     'CTH': '--apcm_mix_time 2',
     'CTH-FD5L1': '--apcm_mix_time 2 --loss mae --loss_freq 0.5',
+    # Component-level mixing with the automatic band count (plain APCM on
+    # datasets with 64+ channels).
+    'VC': '--apcm_components -1',
+    'VC-FD5L1': '--apcm_components -1 --loss mae --loss_freq 0.5',
 }
 for _name, _flags in _EXTRA.items():
     VARIANTS['APCM-' + _name] = _APCM + ' ' + _flags
     # Same objective on the author's GTR: needed to show how much of the gain
     # comes from the loss alone (fair ablation).  CE needs APCM, so skip it.
-    if not _name.startswith(('CE', 'CT')):
+    if not _name.startswith(('CE', 'CT', 'VC')):
         VARIANTS['GTR-' + _name] = '--model GTR ' + _flags
 
 # Per-dataset tuning candidates (docs/APCM_RUN_GUIDE.md, section 7). Flags are

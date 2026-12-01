@@ -19,12 +19,68 @@ import torch.nn.functional as F
 from models.GTR import GTR, future_cycle
 
 
+# Component-level mixing: with few channels, APCM mixes M frequency
+# components of every channel ("virtual channels") instead of the raw series.
+# The automatic rule targets at least COMPONENT_TOKENS tokens per patch and is
+# shared by every dataset, so datasets with many channels get M = 1 and run
+# exactly plain APCM.
+COMPONENT_TOKENS = 64
+MAX_COMPONENTS = 4
+
+
+def resolve_components(setting, channels):
+    """Number of frequency components per channel.
+
+    setting = 0 disables the decomposition, a positive value fixes M, and -1
+    applies the automatic rule M = min(MAX_COMPONENTS, ceil(COMPONENT_TOKENS / C)).
+    """
+    if setting == 0:
+        return 1
+    if setting > 0:
+        return int(setting)
+    if setting == -1:
+        return max(1, min(MAX_COMPONENTS, -(-COMPONENT_TOKENS // channels)))
+    raise ValueError('apcm_components must be -1, 0 or positive')
+
+
+def band_edges(length, num_components):
+    """Log-spaced rFFT bin edges that split [0, length // 2] into bands.
+
+    The lowest band holds the mean and the trend, the highest one the
+    short-period variation.  Duplicate edges are merged, so very short inputs
+    may produce fewer bands than requested.
+    """
+    num_bins = length // 2 + 1
+    edges = [0]
+    for m in range(1, num_components):
+        edge = int(round(num_bins ** (m / num_components)))
+        if edges[-1] < edge < num_bins:
+            edges.append(edge)
+    edges.append(num_bins)
+    return edges
+
+
+def split_components(x, edges):
+    """Split x (B, C, T) into band-limited components (B, C, M, T).
+
+    The bands partition the rFFT bins, so the components sum back to x.
+    """
+    length = x.shape[-1]
+    spectrum = torch.fft.rfft(x, dim=-1)
+    parts = []
+    for start, stop in zip(edges[:-1], edges[1:]):
+        band = torch.zeros_like(spectrum)
+        band[..., start:stop] = spectrum[..., start:stop]
+        parts.append(torch.fft.irfft(band, n=length, dim=-1))
+    return torch.stack(parts, dim=2)
+
+
 class AdaptivePartialChannelMixer(nn.Module):
     """Patch-wise, permutation-equivariant channel mixer with latent groups."""
 
     def __init__(self, patch_len=16, hidden_dim=32, num_latents=8,
                  dropout=0.1, temperature=0.2, spectral=True, num_channels=0,
-                 mix_time=0, num_patches=0):
+                 mix_time=0, num_patches=0, num_components=1, seq_len=0):
         super().__init__()
         if patch_len <= 0:
             raise ValueError('apcm_patch_len must be positive')
@@ -107,6 +163,24 @@ class AdaptivePartialChannelMixer(nn.Module):
             nn.init.zeros_(self.time_decoder.weight)
             nn.init.zeros_(self.time_decoder.bias)
 
+        # Optional component-level mixing.  Each channel is split into M
+        # frequency bands; the C*M band signals are mixed as tokens, and the
+        # corrections of a channel's bands are summed back.  A learnable band
+        # embedding tells the groups which band a token carries.  With M = 1
+        # nothing is created and the mixer is exactly plain APCM.  Created last
+        # to keep the seeded initialization above unchanged.
+        self.band_edges = None
+        self.band_emb = None
+        if num_components > 1:
+            if num_channels > 0:
+                raise ValueError('apcm_components cannot be combined with apcm_node_emb')
+            if seq_len <= 0:
+                raise ValueError('apcm_components needs the input length')
+            self.band_edges = band_edges(seq_len, num_components)
+            self.band_emb = nn.Parameter(
+                torch.empty(len(self.band_edges) - 1, hidden_dim))
+            nn.init.normal_(self.band_emb, std=hidden_dim ** -0.5)
+
         # Kept for post-hoc analysis; populated with detached tensors in forward.
         self.last_channel_to_latent = None
         self.last_gate = None
@@ -150,6 +224,16 @@ class AdaptivePartialChannelMixer(nn.Module):
 
     def forward(self, x):
         """Return a cross-channel correction for x shaped (B, C, T)."""
+        if self.band_edges is not None:
+            batch, channels, length = x.shape
+            components = split_components(x, self.band_edges)  # (B, C, M, T)
+            num_bands = components.shape[2]
+            correction = self._mix(components.reshape(batch, channels * num_bands, length))
+            return correction.view(batch, channels, num_bands, length).sum(dim=2)
+        return self._mix(x)
+
+    def _mix(self, x):
+        """Mix the tokens of x shaped (B, N, T); N is C or C*M."""
         batch, channels, length = x.shape
         pad = (-length) % self.patch_len
         if pad:
@@ -166,6 +250,10 @@ class AdaptivePartialChannelMixer(nn.Module):
         else:
             encoded_input = patches
         h = self.patch_encoder(encoded_input)  # (B, P, C, D)
+        if self.band_emb is not None:
+            # Tokens are ordered channel-major: (c0 b0, c0 b1, ..., c1 b0, ...).
+            num_bands = self.band_emb.shape[0]
+            h = h + self.band_emb.repeat(channels // num_bands, 1)[None, None]
         h_time = None
         if self.patch_pos is not None:
             if self.patch_pos.shape[0] != h.shape[1]:
@@ -240,6 +328,9 @@ class Model(nn.Module):
             num_channels=self.enc_in if getattr(configs, 'apcm_node_emb', 0) else 0,
             mix_time=int(getattr(configs, 'apcm_mix_time', 0)),
             num_patches=-(-self.seq_len // apcm_patch_len),
+            num_components=resolve_components(
+                int(getattr(configs, 'apcm_components', 0)), self.enc_in),
+            seq_len=self.seq_len,
         )
 
         # Optional channel identity in the forecasting head (APCM-CE).  GTR

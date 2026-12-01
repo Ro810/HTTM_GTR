@@ -241,3 +241,29 @@ Mốc so sánh seed 2024: GTR, GTR-FD5L1, APCM, APCM-FD5L1 của ETT trong
 `../runs.jsonl`. Chỉ chạy tiếp các bộ khác (ETTh2, ETTm2, Solar, Traffic,
 PEMS03/04/07) khi bản lai thắng APCM trên ETT và không kém APCM trên PEMS08;
 khi đó phải chạy cùng một cấu hình cho mọi bộ, không chọn riêng theo dataset.
+
+## 9. APCM theo thành phần tần số (kênh ảo) (02/12/2026)
+
+Với bộ ít kênh, APCM gốc trộn trực tiếp các chuỗi thô, vốn tương quan yếu. Cờ
+`--apcm_components` tách mỗi kênh thành M dải tần (chia các bin rFFT theo thang
+log; dải thấp nhất chứa trung bình và xu hướng), trộn C × M "kênh ảo" rồi cộng
+phần hiệu chỉnh của các dải về lại kênh gốc. Mỗi token có thêm embedding của dải.
+
+- `0`: tắt (mặc định).
+- `M > 0`: cố định M dải.
+- `-1`: quy tắc chung cho mọi bộ, M = min(4, ⌈64 / C⌉). ETT (C = 7) và Weather
+  (C = 21) có M = 4; Solar, Traffic, PEMS có M = 1 và chạy **đúng APCM gốc**
+  (không tạo tham số mới), nên kết quả các bộ nhiều kênh không đổi.
+
+Decoder vẫn khởi tạo bằng 0 nên mô hình bắt đầu đúng bằng GTR. Biến thể:
+`APCM-VC` (MSE) và `APCM-VC-FD5L1` (FD-L1).
+
+```powershell
+python -m pytest tests/test_gtr_apcm.py -q
+python utils/run_apcm_experiments.py --stage full --only ETTh1,ETTh2,ETTm1,ETTm2,Weather --variants APCM-VC-FD5L1 --seeds 2024
+```
+
+Tiêu chí chốt trước khi chạy: APCM-VC-FD5L1 phải có MSE trung bình 4 horizon
+thấp hơn GTR-FD5L1 cùng seed trên đa số trong 5 bộ ít kênh. Đạt thì chạy thêm
+seed 2025, 2026 rồi mới đưa vào bài. Không cần chạy lại các bộ nhiều kênh vì ở
+đó mô hình trùng với APCM gốc.
