@@ -90,12 +90,18 @@ _EXTRA = {
     'CE-FD5L1': '--chan_emb 1 --loss mae --loss_freq 0.5',
     'CE-FD8': '--chan_emb 1 --loss_freq 0.8',
     'CE-HY': '--chan_emb 1 --loss mse_mae',
+    # Channel-time grouping under MSE and under FD-L1: CT replaces the
+    # per-patch groups (ablation), CTH adds a window-wide branch to APCM.
+    'CT': '--apcm_mix_time 1',
+    'CT-FD5L1': '--apcm_mix_time 1 --loss mae --loss_freq 0.5',
+    'CTH': '--apcm_mix_time 2',
+    'CTH-FD5L1': '--apcm_mix_time 2 --loss mae --loss_freq 0.5',
 }
 for _name, _flags in _EXTRA.items():
     VARIANTS['APCM-' + _name] = _APCM + ' ' + _flags
     # Same objective on the author's GTR: needed to show how much of the gain
     # comes from the loss alone (fair ablation).  CE needs APCM, so skip it.
-    if not _name.startswith('CE'):
+    if not _name.startswith(('CE', 'CT')):
         VARIANTS['GTR-' + _name] = '--model GTR ' + _flags
 
 # Per-dataset tuning candidates (docs/APCM_RUN_GUIDE.md, section 7). Flags are

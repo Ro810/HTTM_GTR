@@ -208,3 +208,36 @@ Quy tắc đặt trước khi chạy:
 - Danh sách ứng viên cố định như trong `scripts/APCM_TUNING/run_all.ps1`, không thêm bớt sau khi thấy kết quả test.
 - Chỉ báo cáo phương án do validation chọn, đủ 3 seed và 4 horizon.
 - Tắt RevIN phải ghi rõ là đổi cấu hình theo Bảng 8 của tác giả.
+
+## 8. CT-APCM: gom nhóm theo cả kênh và thời gian (01/12/2026)
+
+APCM gốc chỉ gom C kênh trong từng patch, nên khi C nhỏ (ETT có C = 7, nhỏ hơn
+K = 8) việc gom nhóm mất ý nghĩa và APCM không thấy được quan hệ trễ giữa các
+kênh. Cờ `--apcm_mix_time` thêm cách gom toàn bộ C × P token (kênh, patch) của
+cửa sổ quá khứ vào K nhóm, kèm embedding vị trí patch:
+
+- `0`: APCM gốc (mặc định, không đổi gì).
+- `1`: CT-APCM thuần, nhóm theo cả cửa sổ thay cho nhóm theo từng patch. Dùng
+  làm ablation; có thể làm kém các bộ nhiều kênh vì chỉ còn K nhóm cho cả cửa sổ.
+- `2`: CT-APCM lai, giữ nguyên APCM gốc và cộng thêm một nhánh theo cả cửa sổ
+  (query và decoder riêng, decoder khởi tạo bằng 0, thêm 976 tham số). Lúc khởi
+  tạo mô hình đúng bằng APCM gốc; nhánh mới chỉ hoạt động khi giúp giảm loss.
+
+Biến thể: `APCM-CTH`, `APCM-CTH-FD5L1` (bản lai) và `APCM-CT`, `APCM-CT-FD5L1`
+(bản thuần), mỗi bản train bằng MSE và FD-L1.
+
+```bash
+# Kiểm tra cài đặt
+python -m pytest tests/test_gtr_apcm.py -q
+
+# Bước 1: ETTh1, ETTm1 và PEMS08 (canh chừng bộ nhiều kênh), seed 2024.
+# APCM được thêm để có mốc train bằng MSE trên PEMS08; các lần đã chạy sẽ tự bỏ qua.
+python utils/run_apcm_experiments.py --stage full --only ETTh1,ETTm1,PEMS08 \
+  --variants APCM,APCM-CTH,APCM-CTH-FD5L1 --seeds 2024
+```
+
+Mốc so sánh seed 2024: GTR, GTR-FD5L1, APCM, APCM-FD5L1 của ETT trong
+`results_apcm_mse/runs.jsonl`; APCM-FD5L1 của PEMS08 (đủ 4 horizon) trong
+`../runs.jsonl`. Chỉ chạy tiếp các bộ khác (ETTh2, ETTm2, Solar, Traffic,
+PEMS03/04/07) khi bản lai thắng APCM trên ETT và không kém APCM trên PEMS08;
+khi đó phải chạy cùng một cấu hình cho mọi bộ, không chọn riêng theo dataset.
