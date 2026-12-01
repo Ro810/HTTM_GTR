@@ -23,7 +23,8 @@ class AdaptivePartialChannelMixer(nn.Module):
     """Patch-wise, permutation-equivariant channel mixer with latent groups."""
 
     def __init__(self, patch_len=16, hidden_dim=32, num_latents=8,
-                 dropout=0.1, temperature=0.2, spectral=True, num_channels=0):
+                 dropout=0.1, temperature=0.2, spectral=True, num_channels=0,
+                 mix_time=0, num_patches=0):
         super().__init__()
         if patch_len <= 0:
             raise ValueError('apcm_patch_len must be positive')
@@ -74,9 +75,78 @@ class AdaptivePartialChannelMixer(nn.Module):
             nn.init.normal_(self.node_emb, std=hidden_dim ** -0.5)
             self.node_weight = nn.Parameter(torch.zeros(1))
 
+        # Optional channel-time grouping.  Plain APCM groups the C channels of
+        # each patch separately, so with few channels (C <= K) the grouping
+        # degenerates and lagged relations ("load now, oil temperature later")
+        # are invisible.  Channel-time grouping pools all C*P channel-patch
+        # tokens of the look-back window into K latent groups, with a learnable
+        # patch position so a group can tell early patches from late ones.
+        # Only the observed window is mixed, so no future information leaks.
+        #   mix_time=0: plain APCM (per-patch groups only).
+        #   mix_time=1: CT-APCM, the per-patch groups are replaced by
+        #               window-wide groups.
+        #   mix_time=2: CT-APCM hybrid, plain APCM plus a second, window-wide
+        #               branch with its own queries and zero-initialized
+        #               decoder, so it starts exactly at plain APCM.
+        # Created last to keep the seeded initialization above unchanged.
+        if mix_time not in (0, 1, 2):
+            raise ValueError('apcm_mix_time must be 0, 1 or 2')
+        self.mix_time = int(mix_time)
+        self.patch_pos = None
+        self.time_queries = None
+        self.time_decoder = None
+        if self.mix_time:
+            if num_patches <= 0:
+                raise ValueError('apcm_mix_time needs the number of patches')
+            self.patch_pos = nn.Parameter(torch.empty(num_patches, hidden_dim))
+            nn.init.normal_(self.patch_pos, std=hidden_dim ** -0.5)
+        if self.mix_time == 2:
+            self.time_queries = nn.Parameter(torch.empty(num_latents, hidden_dim))
+            nn.init.normal_(self.time_queries, std=hidden_dim ** -0.5)
+            self.time_decoder = nn.Linear(hidden_dim, patch_len)
+            nn.init.zeros_(self.time_decoder.weight)
+            nn.init.zeros_(self.time_decoder.bias)
+
         # Kept for post-hoc analysis; populated with detached tensors in forward.
         self.last_channel_to_latent = None
         self.last_gate = None
+
+    def _group(self, h, queries, window):
+        """Soft-group the tokens h (B, P, C, D) with K latent queries.
+
+        window=False writes the C channels of each patch into that patch's own
+        K groups; window=True writes all P*C channel-patch tokens into K groups
+        shared by the whole window.  Each token then reads back from the groups
+        it matches best.  Returns the read-back tokens and the write weights.
+        """
+        batch, num_patches, channels, _ = h.shape
+        # Soft clustering: every latent selects relevant channel tokens.
+        h_norm = F.normalize(h, dim=-1)
+        q_norm = F.normalize(queries, dim=-1)
+        scores = torch.einsum('bpcd,kd->bpck', h_norm, q_norm)
+        # h and q are unit-normalized already; temperature alone controls the
+        # softness.  A second sqrt(D) scale would make large-C assignments
+        # almost uniform and collapse the latent groups.
+        if self.node_emb is not None:
+            if self.node_emb.shape[0] != channels:
+                raise ValueError('apcm_node_emb was built for {} channels, got {}'.format(
+                    self.node_emb.shape[0], channels))
+            # Static channel-to-group affinity, shared by all samples and patches.
+            static = F.normalize(self.node_emb, dim=-1) @ q_norm.t()  # (C, K)
+            scores = scores + self.node_weight * static
+        scores = scores / self.temperature
+        # Each token reads from the latent groups it most closely matches.
+        latent_for_channel = F.softmax(scores, dim=-1)  # normalize over groups
+        if window:
+            flat = scores.reshape(batch, num_patches * channels, -1)
+            channel_to_latent = F.softmax(flat, dim=1).view_as(scores)
+            latent_tokens = torch.einsum('bpck,bpcd->bkd', channel_to_latent, h)
+            mixed = torch.einsum('bpck,bkd->bpcd', latent_for_channel, latent_tokens)
+        else:
+            channel_to_latent = F.softmax(scores, dim=2)  # normalize over channels
+            latent_tokens = torch.einsum('bpck,bpcd->bpkd', channel_to_latent, h)
+            mixed = torch.einsum('bpck,bpkd->bpcd', latent_for_channel, latent_tokens)
+        return mixed, channel_to_latent
 
     def forward(self, x):
         """Return a cross-channel correction for x shaped (B, C, T)."""
@@ -96,31 +166,25 @@ class AdaptivePartialChannelMixer(nn.Module):
         else:
             encoded_input = patches
         h = self.patch_encoder(encoded_input)  # (B, P, C, D)
+        h_time = None
+        if self.patch_pos is not None:
+            if self.patch_pos.shape[0] != h.shape[1]:
+                raise ValueError('apcm_mix_time was built for {} patches, got {}'.format(
+                    self.patch_pos.shape[0], h.shape[1]))
+            h_time = h + self.patch_pos[None, :, None, :]
+        if self.mix_time == 1:
+            h = h_time
 
-        # Soft clustering: every latent selects relevant channels in each patch.
-        h_norm = F.normalize(h, dim=-1)
-        q_norm = F.normalize(self.latent_queries, dim=-1)
-        scores = torch.einsum('bpcd,kd->bpck', h_norm, q_norm)
-        # h and q are unit-normalized already; temperature alone controls the
-        # softness.  A second sqrt(D) scale would make large-C assignments
-        # almost uniform and collapse the latent groups.
-        if self.node_emb is not None:
-            if self.node_emb.shape[0] != channels:
-                raise ValueError('apcm_node_emb was built for {} channels, got {}'.format(
-                    self.node_emb.shape[0], channels))
-            # Static channel-to-group affinity, shared by all samples and patches.
-            static = F.normalize(self.node_emb, dim=-1) @ q_norm.t()  # (C, K)
-            scores = scores + self.node_weight * static
-        scores = scores / self.temperature
-        channel_to_latent = F.softmax(scores, dim=2)  # normalize over channels
-        latent_tokens = torch.einsum('bpck,bpcd->bpkd', channel_to_latent, h)
-
-        # Each channel reads from the latent groups it most closely matches.
-        latent_for_channel = F.softmax(scores, dim=-1)  # normalize over groups
-        mixed = torch.einsum('bpck,bpkd->bpcd', latent_for_channel, latent_tokens)
-
+        # The window-wide branch replaces (mix_time=1) or complements
+        # (mix_time=2) the per-patch grouping.
+        mixed, channel_to_latent = self._group(h, self.latent_queries,
+                                               window=self.mix_time == 1)
         gate = torch.sigmoid(self.gate(h))
         correction = self.patch_decoder(self.dropout((mixed - h) * gate))
+        if self.mix_time == 2:
+            mixed_time, _ = self._group(h_time, self.time_queries, window=True)
+            correction = correction + self.time_decoder(
+                self.dropout((mixed_time - h_time) * gate))
         # (B, P, C, L) -> (B, C, P*L) -> original length
         correction = correction.permute(0, 2, 1, 3).contiguous()
         correction = correction.view(batch, channels, -1)[..., :length]
@@ -165,14 +229,17 @@ class Model(nn.Module):
 
         # Construct APCM last so it cannot perturb the seeded initialization of
         # the original GTR parameters above.
+        apcm_patch_len = getattr(configs, 'apcm_patch_len', 16)
         self.APCM = AdaptivePartialChannelMixer(
-            patch_len=getattr(configs, 'apcm_patch_len', 16),
+            patch_len=apcm_patch_len,
             hidden_dim=getattr(configs, 'apcm_dim', 32),
             num_latents=getattr(configs, 'apcm_latents', 8),
             dropout=getattr(configs, 'apcm_dropout', 0.1),
             temperature=getattr(configs, 'apcm_temperature', 0.2),
             spectral=bool(getattr(configs, 'apcm_spectral', 1)),
             num_channels=self.enc_in if getattr(configs, 'apcm_node_emb', 0) else 0,
+            mix_time=int(getattr(configs, 'apcm_mix_time', 0)),
+            num_patches=-(-self.seq_len // apcm_patch_len),
         )
 
         # Optional channel identity in the forecasting head (APCM-CE).  GTR

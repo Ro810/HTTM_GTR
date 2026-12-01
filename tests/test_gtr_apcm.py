@@ -103,6 +103,113 @@ def test_apcm_node_emb_rejects_wrong_channel_count():
     raise AssertionError('expected a ValueError for a channel-count mismatch')
 
 
+def _activate_time_branch(mixer):
+    """Move the decoder(s) of the window-wide grouping off their zero init."""
+    with torch.no_grad():
+        decoder = mixer.time_decoder if mixer.mix_time == 2 else mixer.patch_decoder
+        decoder.weight.normal_(std=0.1)
+
+
+def test_mix_time_starts_exactly_at_apcm_and_gtr():
+    for mode in (1, 2):
+        cfg = configs(seq_len=25)
+        torch.manual_seed(11)
+        baseline = GTR.Model(cfg).eval()
+        torch.manual_seed(11)
+        plain = GTRAPCM.Model(cfg).eval()
+        torch.manual_seed(11)
+        with_ct = GTRAPCM.Model(configs(seq_len=25, apcm_mix_time=mode)).eval()
+
+        # The shared parameters get the same seeded values with and without CT.
+        plain_state = plain.state_dict()
+        for name, value in with_ct.state_dict().items():
+            if name in plain_state:
+                torch.testing.assert_close(value, plain_state[name], rtol=0, atol=0)
+
+        x = torch.randn(3, cfg.seq_len, cfg.enc_in)
+        cycle_index = torch.tensor([2, 6, 10])
+        with torch.no_grad():
+            expected = baseline(x, cycle_index)
+            torch.testing.assert_close(with_ct(x, cycle_index), expected, rtol=0, atol=0)
+
+
+def test_hybrid_equals_plain_apcm_while_time_branch_is_zero():
+    # Even after APCM itself has learned something, the hybrid adds nothing
+    # until its own window-wide decoder moves off zero.
+    torch.manual_seed(5)
+    plain = GTRAPCM.Model(configs()).eval()
+    torch.manual_seed(5)
+    hybrid = GTRAPCM.Model(configs(apcm_mix_time=2)).eval()
+    with torch.no_grad():
+        plain.APCM.patch_decoder.weight.normal_(std=0.1)
+        plain.APCM.gate.weight.normal_(std=0.1)
+    hybrid.load_state_dict(plain.state_dict(), strict=False)
+
+    x = torch.randn(3, 24, 7)
+    cycle_index = torch.tensor([0, 7, 13])
+    with torch.no_grad():
+        torch.testing.assert_close(hybrid(x, cycle_index), plain(x, cycle_index),
+                                   rtol=0, atol=0)
+
+
+def test_mix_time_mixes_across_patches_and_channels():
+    for mode in (1, 2):
+        cfg = configs(apcm_mix_time=mode)
+        mixer = GTRAPCM.Model(cfg).APCM.eval()
+        _activate_time_branch(mixer)
+        x = torch.randn(1, cfg.enc_in, cfg.seq_len)
+        x_changed = x.clone()
+        # Change only the first patch of channel 0.
+        x_changed[0, 0, :cfg.apcm_patch_len] += 3.0
+        with torch.no_grad():
+            delta = mixer(x_changed) - mixer(x)
+        # The last patch of another channel must react: information crossed
+        # both the channel and the time axis.  Plain APCM cannot do this.
+        assert delta[0, 1, -cfg.apcm_patch_len:].abs().sum() > 0
+
+
+def test_plain_apcm_does_not_mix_across_patches():
+    cfg = configs()
+    mixer = GTRAPCM.Model(cfg).APCM.eval()
+    with torch.no_grad():
+        mixer.patch_decoder.weight.normal_(std=0.1)
+    x = torch.randn(1, cfg.enc_in, cfg.seq_len)
+    x_changed = x.clone()
+    x_changed[0, 0, :cfg.apcm_patch_len] += 3.0
+    with torch.no_grad():
+        delta = mixer(x_changed) - mixer(x)
+    assert delta[0, 1, -cfg.apcm_patch_len:].abs().sum() == 0
+
+
+def test_mix_time_is_channel_permutation_equivariant():
+    for mode in (1, 2):
+        cfg = configs(apcm_mix_time=mode)
+        mixer = GTRAPCM.Model(cfg).APCM.eval()
+        _activate_time_branch(mixer)
+        with torch.no_grad():
+            mixer.patch_decoder.weight.normal_(std=0.1)
+        x = torch.randn(2, cfg.enc_in, cfg.seq_len)
+        perm = torch.randperm(cfg.enc_in)
+        with torch.no_grad():
+            torch.testing.assert_close(mixer(x[:, perm]), mixer(x)[:, perm],
+                                       rtol=1e-5, atol=1e-6)
+
+
+def test_mix_time_receives_gradient_once_mixing_is_active():
+    for mode in (1, 2):
+        cfg = configs(apcm_mix_time=mode)
+        model = GTRAPCM.Model(cfg).train()
+        _activate_time_branch(model.APCM)
+        x = torch.randn(2, cfg.seq_len, cfg.enc_in)
+        model(x, torch.tensor([0, 4])).square().mean().backward()
+        params = [model.APCM.patch_pos]
+        if mode == 2:
+            params.append(model.APCM.time_queries)
+        for param in params:
+            grad = param.grad
+            assert grad is not None and torch.isfinite(grad).all() and grad.abs().sum() > 0
+
+
 def test_default_loss_matches_author_mse():
     import torch.nn as nn
     from utils.losses import ForecastLoss

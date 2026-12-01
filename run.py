@@ -68,6 +68,10 @@ parser.add_argument('--apcm_spectral', type=int, default=1,
                     help='GTRAPCM: include patch FFT magnitudes in channel routing (1/0)')
 parser.add_argument('--apcm_node_emb', type=int, default=0,
                     help='GTRAPCM: add a learnable per-channel identity to the routing (APCM-NE, 1/0)')
+parser.add_argument('--apcm_mix_time', type=int, default=0,
+                    help='GTRAPCM channel-time grouping: 0 = plain APCM (per-patch groups); '
+                         '1 = CT-APCM, window-wide groups replace the per-patch ones; '
+                         '2 = CT-APCM hybrid, plain APCM plus a zero-initialized window-wide branch')
 parser.add_argument('--chan_emb', type=int, default=0,
                     help='GTRAPCM: learnable per-channel embedding added to the d_model features (APCM-CE, 1/0)')
 parser.add_argument('--future_cycle', type=int, default=0,
