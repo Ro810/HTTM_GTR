@@ -320,3 +320,35 @@ Tiêu chí chốt trước (chọn bằng MSE trung bình 4 horizon trên valida
 xem test): cấu hình được chọn phải thắng GTR-FD5L1 trên cả ETTh2 và ETTm2, và
 trên PEMS08, Solar không kém APCM-FD5L1 quá khoảng 1%. Đạt thì chạy 3 seed trên
 mọi bộ với đúng cấu hình đó.
+
+## 12. Validation cố định và tốc độ học trung gian cho GTR (02/12/2026)
+
+**Validation cố định (`--protocol v3`).** Loader validation của code gốc xáo
+trộn và bỏ batch cuối, nên cùng một checkpoint cho validation MSE lệch khoảng
+1% giữa hai lần đánh giá và việc chọn checkpoint bị nhiễu. Với `--protocol v3`
+runner thêm `--val_fixed 1` cho mọi lần chạy: validation đánh giá đủ mẫu, đúng
+thứ tự. Đây là sửa quy trình đánh giá, áp dụng cho mọi mô hình kể cả GTR và
+GTR-FD5L1, nên baseline cũng phải chạy lại với v3. Kết quả v3 ghi vào
+`results_valfix/`, checkpoint có tiền tố `APCM_VALFIX_`; kết quả và checkpoint
+v2 (`results_apcm_mse/`, `APCM_MSESEL_`) không bị dùng lại hay ghi đè.
+
+**Tốc độ học trung gian.** Hai biến thể mới chỉ khác `APCM-VC4-FD5L1-WS` ở hệ
+số learning rate của GTR sau 3 epoch khóa:
+
+| Variant | Learning rate của GTR sau khi khóa |
+|---|---|
+| `APCM-VC4-FD5L1-WS` | 0.1 lần |
+| `APCM-VC4-FD5L1-WS3` | 0.3 lần |
+| `APCM-VC4-FD5L1-WS5` | 0.5 lần |
+| `APCM-VC4-FD5L1-WSF` | 1.0 lần (đầy đủ) |
+
+Sàng lọc (seed 2024). GTR-FD5L1 v3 được train tự động trước biến thể warm start
+đầu tiên của mỗi bộ và horizon:
+
+```powershell
+python utils/run_apcm_experiments.py --protocol v3 --stage full --only ETTh1,ETTm2,PEMS08 --variants GTR-FD5L1,APCM-VC4-FD5L1-WS,APCM-VC4-FD5L1-WS3,APCM-VC4-FD5L1-WS5,APCM-VC4-FD5L1-WSF --seeds 2024
+```
+
+Chọn một hệ số dùng cho mọi bộ: hệ số thắng GTR-FD5L1 (v3) trên cả ETTh1 và
+ETTm2 và có mức giảm lớn nhất trên PEMS08. Sau đó chạy hệ số đó cùng
+GTR-FD5L1 v3 trên mọi bộ: 3 seed cho ETT và Weather, seed 2024 cho các bộ còn lại.

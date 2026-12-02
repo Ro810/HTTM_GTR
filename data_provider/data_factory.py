@@ -28,8 +28,12 @@ def data_provider(args, flag):
         freq = args.freq
         Data = Dataset_Pred
     else:
-        shuffle_flag = True
-        drop_last = True
+        # The original loader shuffles and drops the last batch for validation
+        # too, so the validation MSE of one checkpoint varies between calls.
+        # With --val_fixed 1 every sample is evaluated in a fixed order.
+        fixed = flag == 'val' and getattr(args, 'val_fixed', 0)
+        shuffle_flag = not fixed
+        drop_last = not fixed
         batch_size = args.batch_size
         freq = args.freq
 

@@ -83,6 +83,10 @@ parser.add_argument('--freeze_base_epochs', type=int, default=0,
                     help='staged training: keep every non-APCM parameter fixed for the first N epochs')
 parser.add_argument('--base_lr_scale', type=float, default=1.0,
                     help='staged training: learning-rate factor for non-APCM parameters after the freeze')
+parser.add_argument('--val_fixed', type=int, default=0,
+                    help='1 = evaluate validation in a fixed order without dropping the last batch, so '
+                         'a checkpoint always gets the same validation MSE (default 0 keeps the '
+                         'original shuffled loader with drop_last)')
 parser.add_argument('--chan_emb', type=int, default=0,
                     help='GTRAPCM: learnable per-channel embedding added to the d_model features (APCM-CE, 1/0)')
 parser.add_argument('--future_cycle', type=int, default=0,

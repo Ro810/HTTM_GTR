@@ -149,6 +149,30 @@ for _base in ('APCM-FD5L1', 'APCM-VC-FD5L1', 'APCM-VC4-FD5L1'):
 # training while the warm-started model stays the first checkpoint candidate.
 VARIANTS['APCM-VC4-FD5L1-WSF'] = (VARIANTS['APCM-VC4-FD5L1'] +
                                   ' --init_from auto --freeze_base_epochs 3 --base_lr_scale 1.0')
+# Intermediate base learning rates after the freeze (0.3x and 0.5x).
+for _tag, _scale in (('WS3', '0.3'), ('WS5', '0.5')):
+    VARIANTS['APCM-VC4-FD5L1-' + _tag] = (
+        VARIANTS['APCM-VC4-FD5L1'] +
+        ' --init_from auto --freeze_base_epochs 3 --base_lr_scale ' + _scale)
+
+# Evaluation protocol.  'v2' is the original shuffled validation loader;
+# 'v3' (--val_fixed) evaluates validation in a fixed order without dropping
+# the last batch.  v3 runs use their own checkpoint prefix and output folder,
+# so v2 results and checkpoints are never reused or overwritten.
+PROTOCOLS = {
+    'v2': dict(prefix='APCM_MSESEL', name='val_mse_v2', flags='', out='results_apcm_mse'),
+    'v3': dict(prefix='APCM_VALFIX', name='val_mse_v3', flags=' --val_fixed 1',
+               out='results_valfix'),
+}
+PROTOCOL = PROTOCOLS['v2']
+
+
+def use_protocol(name):
+    """Select the evaluation protocol and its default output folder."""
+    global PROTOCOL, OUT, LOG
+    PROTOCOL = PROTOCOLS[name]
+    OUT = os.path.join(ROOT, os.environ.get('APCM_OUT', PROTOCOL['out']))
+    LOG = os.path.join(OUT, 'logs')
 
 
 def job_key(dataset, horizon, variant, seed):
@@ -159,9 +183,9 @@ def checkpoint_path(dataset, horizon, variant, seed):
     """Checkpoint written by run.py for one job, relative to ROOT."""
     cfg = DATA[dataset]
     model = re.search(r'--model (\S+)', VARIANTS[variant]).group(1)
-    setting = 'APCM_MSESEL_{}_{}_{}_ftM_sl96_pl{}_cycle{}_seed{}'.format(
-        job_key(dataset, horizon, variant, seed), model, cfg['data'], horizon,
-        cfg['cycle'], seed)
+    setting = '{}_{}_{}_{}_ftM_sl96_pl{}_cycle{}_seed{}'.format(
+        PROTOCOL['prefix'], job_key(dataset, horizon, variant, seed), model, cfg['data'],
+        horizon, cfg['cycle'], seed)
     return os.path.join('checkpoints', setting, 'checkpoint.pth')
 
 
@@ -247,12 +271,12 @@ def run_one(dataset, horizon, variant, seed, threads):
         model_args = model_args.replace('--init_from auto', '--init_from ' + base.replace(os.sep, '/'))
     args = (
         '-u run.py --is_training 1 --root_path ./dataset/ --data_path {path} '
-        '--model_id APCM_MSESEL_{key} --data {data} --features M --seq_len 96 '
-        '--pred_len {horizon} --enc_in {enc} --cycle {cycle} {extra} {model_args} '
+        '--model_id {prefix}_{key} --data {data} --features M --seq_len 96 '
+        '--pred_len {horizon} --enc_in {enc} --cycle {cycle} {extra} {model_args}{protocol_flags} '
         '--itr 1 --random_seed {seed} --num_workers 0'
-    ).format(path=cfg['path'], key=key, data=cfg['data'], horizon=horizon,
-             enc=cfg['enc'], cycle=cfg['cycle'], extra=cfg['extra'],
-             model_args=model_args, seed=seed)
+    ).format(path=cfg['path'], prefix=PROTOCOL['prefix'], key=key, data=cfg['data'],
+             horizon=horizon, enc=cfg['enc'], cycle=cfg['cycle'], extra=cfg['extra'],
+             model_args=model_args, protocol_flags=PROTOCOL['flags'], seed=seed)
 
     env = dict(os.environ, OMP_NUM_THREADS=str(threads),
                MKL_NUM_THREADS=str(threads), PYTHONIOENCODING='utf-8')
@@ -274,7 +298,7 @@ def run_one(dataset, horizon, variant, seed, threads):
         'seed': seed,
         **parsed,
         'selection_metric': 'vali_mse',
-        'protocol': 'val_mse_v2',
+        'protocol': PROTOCOL['name'],
         'epochs': len(re.findall(r'Epoch: \d+ cost time', output)),
         'seconds': round(time.time() - started, 1),
     }
@@ -290,7 +314,11 @@ def main():
     parser.add_argument('--pred_lens', default='',
                         help='optional comma-separated forecast horizons')
     parser.add_argument('--threads', type=int, default=5)
+    parser.add_argument('--protocol', choices=sorted(PROTOCOLS), default='v2',
+                        help='v2: original shuffled validation (results_apcm_mse); '
+                             'v3: fixed-order validation without drop_last (results_valfix)')
     args = parser.parse_args()
+    use_protocol(args.protocol)
 
     variants = [x for x in args.variants.split(',') if x]
     seeds = [int(x) for x in args.seeds.split(',') if x]
