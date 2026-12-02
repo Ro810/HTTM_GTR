@@ -100,6 +100,10 @@ _EXTRA = {
     # datasets with 64+ channels).
     'VC': '--apcm_components -1',
     'VC-FD5L1': '--apcm_components -1 --loss mae --loss_freq 0.5',
+    # Component-level mixing with four bands on every dataset, whatever its
+    # number of channels: one configuration for all benchmarks.
+    'VC4': '--apcm_components 4',
+    'VC4-FD5L1': '--apcm_components 4 --loss mae --loss_freq 0.5',
 }
 for _name, _flags in _EXTRA.items():
     VARIANTS['APCM-' + _name] = _APCM + ' ' + _flags
@@ -137,9 +141,14 @@ for _base in ('GTR-FD5L1', 'APCM-FD5L1', 'APCM-CE-FD5L1'):
 # learning rate.  The warm-started model is the first checkpoint candidate, so
 # the selected model never has a higher validation MSE than GTR-FD5L1.
 WARM_BASE = 'GTR-FD5L1'
-for _base in ('APCM-FD5L1', 'APCM-VC-FD5L1'):
+for _base in ('APCM-FD5L1', 'APCM-VC-FD5L1', 'APCM-VC4-FD5L1'):
     VARIANTS[_base + '-WS'] = (VARIANTS[_base] +
                                ' --init_from auto --freeze_base_epochs 3 --base_lr_scale 0.1')
+# Same warm start and 3 frozen epochs, then the base trains at the full
+# learning rate (suffix -WSF), so it can co-adapt with the branch as in joint
+# training while the warm-started model stays the first checkpoint candidate.
+VARIANTS['APCM-VC4-FD5L1-WSF'] = (VARIANTS['APCM-VC4-FD5L1'] +
+                                  ' --init_from auto --freeze_base_epochs 3 --base_lr_scale 1.0')
 
 
 def job_key(dataset, horizon, variant, seed):

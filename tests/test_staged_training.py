@@ -96,6 +96,19 @@ def test_learning_rate_schedule_keeps_the_group_scale():
     assert abs(base_group['lr'] - 0.001 * 0.8 * 0.1) < 1e-12
 
 
+def test_full_rate_base_follows_the_schedule_after_the_freeze():
+    exp = make_exp(configs(base_lr_scale=1.0))
+    optimizer = exp._select_optimizer()
+    branch_group, base_group = optimizer.param_groups
+    exp._set_base_lr(optimizer, epoch=2)
+    assert base_group['lr'] == 0.0
+    exp._set_base_lr(optimizer, epoch=3)
+    adjust_learning_rate(optimizer, None, 4, exp.args, printout=False)
+    exp._set_base_lr(optimizer, epoch=4)
+    assert abs(base_group['lr'] - branch_group['lr']) < 1e-12
+    assert abs(base_group['lr'] - 0.001 * 0.8) < 1e-12
+
+
 def test_plain_training_keeps_a_single_parameter_group():
     exp = make_exp(configs(freeze_base_epochs=0, base_lr_scale=1.0))
     assert len(exp._select_optimizer().param_groups) == 1

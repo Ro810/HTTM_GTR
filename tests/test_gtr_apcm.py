@@ -264,6 +264,19 @@ def test_components_auto_is_plain_apcm_on_many_channels():
                                    rtol=0, atol=0)
 
 
+def test_fixed_components_apply_and_start_at_gtr_on_many_channels():
+    torch.manual_seed(8)
+    baseline = GTR.Model(configs(enc_in=70)).eval()
+    torch.manual_seed(8)
+    model = GTRAPCM.Model(configs(enc_in=70, apcm_components=4)).eval()
+    assert model.APCM.band_emb is not None and model.APCM.band_emb.shape[0] == 4
+    x = torch.randn(2, 24, 70)
+    cycle_index = torch.tensor([0, 5])
+    with torch.no_grad():
+        torch.testing.assert_close(model(x, cycle_index), baseline(x, cycle_index),
+                                   rtol=0, atol=0)
+
+
 def test_components_are_channel_permutation_equivariant():
     cfg = configs(apcm_components=-1)
     mixer = GTRAPCM.Model(cfg).APCM.eval()

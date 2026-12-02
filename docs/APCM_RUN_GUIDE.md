@@ -276,8 +276,10 @@ trên ETT APCM-FD5L1 thua GTR-FD5L1 khoảng 1%. Biến thể `-WS`:
 1. Nạp checkpoint GTR-FD5L1 đã train của cùng bộ, horizon, seed (`--init_from`).
    Nhánh APCM vẫn khởi tạo bằng 0 nên mô hình lúc đầu đúng bằng GTR-FD5L1.
 2. Mô hình khởi tạo này là checkpoint ứng viên đầu tiên của early stopping, nên
-   mô hình được chọn **không bao giờ có validation MSE cao hơn GTR-FD5L1**
+   mô hình được chọn gần như không có validation MSE cao hơn GTR-FD5L1
    (dòng `Warm start | Vali MSE` trong log, trường `init_vali_mse` trong kết quả).
+   Validation loader của code gốc xáo trộn và bỏ batch cuối, nên cùng một
+   checkpoint có thể cho validation MSE lệch khoảng 1% giữa hai lần đánh giá.
 3. 3 epoch đầu chỉ train nhánh APCM (`--freeze_base_epochs 3`); sau đó train cả
    mô hình, phần GTR với learning rate bằng 0.1 lần (`--base_lr_scale 0.1`).
 
@@ -295,3 +297,26 @@ Tiêu chí chốt trước: APCM-VC-FD5L1-WS có MSE trung bình 4 horizon thấ
 GTR-FD5L1 (cùng checkpoint gốc) trên ít nhất 3/4 bộ ETT. Đạt thì chạy 3 seed,
 rồi chạy cùng cấu hình cho mọi bộ còn lại (Solar, Traffic, PEMS) vì cách train
 thay đổi so với APCM gốc.
+
+## 11. Một cấu hình cho mọi bộ: VC 4 thành phần + warm start (02/12/2026)
+
+Bản `APCM-VC-FD5L1-WS` thắng GTR-FD5L1 trên ETT và Weather nhưng trên các bộ
+nhiều kênh giảm ít hơn APCM-FD5L1 train chung (PEMS08: 9.4% so với 16.9%).
+Ba biến thể sau dùng **cùng một cấu hình cho mọi bộ**, không chia theo số kênh:
+
+| Variant | Thành phần | Sau 3 epoch khóa GTR |
+|---|---|---|
+| `APCM-VC4-FD5L1-WSF` (U1) | luôn 4 (`--apcm_components 4`) | GTR học với learning rate đầy đủ (`--base_lr_scale 1.0`) |
+| `APCM-VC4-FD5L1-WS` (U2) | luôn 4 | GTR học với 0.1 lần learning rate |
+| `APCM-VC4-FD5L1` (U3) | luôn 4 | không warm start, train chung từ đầu |
+
+Sàng lọc (seed 2024) trên ETTh2, ETTm2, PEMS08, Solar:
+
+```powershell
+python utils/run_apcm_experiments.py --stage full --only ETTh2,ETTm2,PEMS08,Solar --variants APCM-VC4-FD5L1-WSF,APCM-VC4-FD5L1-WS,APCM-VC4-FD5L1 --seeds 2024
+```
+
+Tiêu chí chốt trước (chọn bằng MSE trung bình 4 horizon trên validation, không
+xem test): cấu hình được chọn phải thắng GTR-FD5L1 trên cả ETTh2 và ETTm2, và
+trên PEMS08, Solar không kém APCM-FD5L1 quá khoảng 1%. Đạt thì chạy 3 seed trên
+mọi bộ với đúng cấu hình đó.
