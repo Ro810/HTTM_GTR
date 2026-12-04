@@ -176,24 +176,6 @@ for _host in ('DLinear', 'iTransformer', 'PatchTST'):
         '--apcm_components 4 --init_from auto --freeze_base_epochs 3 --base_lr_scale 1.0')
     WARM_BASES[_name + '-SPARC'] = _name
 
-# Look-back study (the GTR paper, Figure 3): GTR and GTR-SPARC (MSE loss,
-# warm-started from the GTR of the same look-back) with shorter windows.
-# --seq_len is appended after the default 96, so argparse keeps it.
-for _len in (12, 24, 48):
-    _gtr = 'GTR-T{}'.format(_len)
-    VARIANTS[_gtr] = '--model GTR --seq_len {}'.format(_len)
-    VARIANTS['SPARC-T{}'.format(_len)] = (
-        VARIANTS['APCM-VC4'] + ' --seq_len {} --init_from auto '
-        '--freeze_base_epochs 3 --base_lr_scale 1.0'.format(_len))
-    WARM_BASES['SPARC-T{}'.format(_len)] = _gtr
-
-
-def seq_len_of(variant):
-    """Look-back length of a variant (96 unless it sets --seq_len)."""
-    found = re.findall(r'--seq_len (\d+)', VARIANTS[variant])
-    return int(found[-1]) if found else 96
-
-
 def warm_base(variant):
     """Variant whose trained checkpoint a warm-started variant loads."""
     return WARM_BASES.get(variant, WARM_BASE)
@@ -234,9 +216,9 @@ def checkpoint_path(dataset, horizon, variant, seed):
     """Checkpoint written by run.py for one job, relative to ROOT."""
     cfg = DATA[dataset]
     model = re.search(r'--model (\S+)', VARIANTS[variant]).group(1)
-    setting = '{}_{}_{}_{}_ftM_sl{}_pl{}_cycle{}_seed{}'.format(
+    setting = '{}_{}_{}_{}_ftM_sl96_pl{}_cycle{}_seed{}'.format(
         PROTOCOL['prefix'], job_key(dataset, horizon, variant, seed), model, cfg['data'],
-        seq_len_of(variant), horizon, cfg['cycle'], seed)
+        horizon, cfg['cycle'], seed)
     return os.path.join('checkpoints', setting, 'checkpoint.pth')
 
 

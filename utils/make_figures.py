@@ -4,14 +4,14 @@ Run from the repository root after the v3 runs, e.g.
 
     python utils/make_figures.py --dataset PEMS08 --seed 2024
 
-It writes three PDF figures (plus PNG copies) to --out:
-  fig_corr_<ds>   correlation between sensors (training split), sorted so
-                  that related sensors sit together: the channel structure
-                  SPARC exploits;
+It writes two PDF figures (plus PNG copies) to --out:
+  fig_corr_<ds>   correlation between sensors (training split) in the
+                  lowest and the highest SPARC frequency band, on the same
+                  sensor order: the cross-channel structure differs by band,
+                  which is why SPARC mixes each band separately;
   fig_groups_<ds> latent group each sensor reads from, for one window at
                   night and one at the morning peak: groups change with the
-                  traffic state;
-  fig_pred_<ds>   GTR and GTR-SPARC forecasts against the ground truth.
+                  traffic state.
 """
 import argparse
 import glob
@@ -31,6 +31,7 @@ sys.path.insert(0, os.path.join(ROOT, 'utils'))
 import run_apcm_experiments as runner  # noqa: E402
 from data_provider.data_factory import data_provider  # noqa: E402
 from models import GTR as gtr_module, GTRAPCM as sparc_module  # noqa: E402
+from models.GTRAPCM import band_edges, split_components  # noqa: E402
 
 
 def build_args(dataset, variant, pred_len):
@@ -79,16 +80,26 @@ def save(fig, out, name):
 
 def fig_corr(args, dataset, out, max_sensors):
     train, _ = data_provider(args, 'train')
-    data = np.asarray(train.data_x)[:, :max_sensors]
-    corr = np.corrcoef(data.T)
-    # Sort by the leading eigenvectors so correlated sensors are adjacent.
-    _, vecs = np.linalg.eigh(corr)
+    data = torch.as_tensor(np.asarray(train.data_x)[:, :max_sensors].T, dtype=torch.float32)
+    # Non-overlapping training windows of the model's look-back, split into
+    # the SPARC bands; correlations are taken over all windows of one band.
+    num = data.shape[1] // args.seq_len
+    windows = data[:, :num * args.seq_len].reshape(data.shape[0], num, args.seq_len).transpose(0, 1)
+    edges = band_edges(args.seq_len, args.apcm_components)
+    parts = split_components(windows, edges)  # (N, C, M, T)
+    bands = [(0, 'Dải tần thấp nhất'), (parts.shape[2] - 1, 'Dải tần cao nhất')]
+    corrs = [np.corrcoef(parts[:, :, m, :].transpose(0, 1).reshape(parts.shape[1], -1).numpy())
+             for m, _ in bands]
+    # Order sensors by the leading eigenvectors of the low band.
+    _, vecs = np.linalg.eigh(corrs[0])
     order = np.argsort(np.arctan2(vecs[:, -2], vecs[:, -1]))
-    fig, ax = plt.subplots(figsize=(4.2, 3.6))
-    im = ax.imshow(corr[np.ix_(order, order)], cmap='RdBu_r', vmin=-1, vmax=1)
-    ax.set_xlabel('Cảm biến (đã sắp xếp)')
-    ax.set_ylabel('Cảm biến (đã sắp xếp)')
-    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label='Hệ số tương quan Pearson')
+    fig, axes = plt.subplots(1, 2, figsize=(7.2, 3.4))
+    for ax, corr, (_, title) in zip(axes, corrs, bands):
+        im = ax.imshow(corr[np.ix_(order, order)], cmap='RdBu_r', vmin=-1, vmax=1)
+        ax.set_title(title)
+        ax.set_xlabel('Cảm biến')
+    axes[0].set_ylabel('Cảm biến')
+    fig.colorbar(im, ax=axes, fraction=0.046, pad=0.04, label='Hệ số tương quan Pearson')
     save(fig, out, 'fig_corr_' + dataset)
 
 
@@ -128,38 +139,14 @@ def fig_groups(model, args, dataset_name, out, band, max_sensors):
     save(fig, out, 'fig_groups_' + dataset_name)
 
 
-def fig_pred(gtr, sparc, args, dataset_name, out, index, sensor):
-    x, y, cycle, _ = test_window(args, index)
-    with torch.no_grad():
-        pred_gtr = gtr(x, cycle)[0, :, sensor].numpy()
-        pred_sparc = sparc(x, cycle)[0, :, sensor].numpy()
-    history = x[0, :, sensor].numpy()
-    truth = y[0, -args.pred_len:, sensor].numpy()
-    t_in = np.arange(len(history))
-    t_out = np.arange(len(history), len(history) + len(truth))
-    fig, ax = plt.subplots(figsize=(6.4, 2.6))
-    ax.plot(t_in, history, color='0.5', lw=1, label='Đầu vào')
-    ax.plot(t_out, truth, color='k', lw=1.2, label='Giá trị thật')
-    ax.plot(t_out, pred_gtr, color='tab:blue', lw=1.2, ls='--', label='GTR')
-    ax.plot(t_out, pred_sparc, color='tab:red', lw=1.2, label='GTR-SPARC')
-    ax.set_xlabel('Bước thời gian')
-    ax.set_ylabel('Giá trị (đã chuẩn hóa)')
-    ax.legend(ncol=4, fontsize=7, loc='lower center', bbox_to_anchor=(0.5, 1.0), frameon=False)
-    save(fig, out, 'fig_pred_' + dataset_name)
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--dataset', default='PEMS08')
     parser.add_argument('--seed', type=int, default=2024)
-    parser.add_argument('--gtr_variant', default='GTR')
     parser.add_argument('--sparc_variant', default='APCM-VC4-WSF',
                         help='runner variant of GTR-SPARC trained with MSE')
-    parser.add_argument('--pred_len', type=int, default=96, help='horizon of the forecast plot')
     parser.add_argument('--group_pred_len', type=int, default=12)
     parser.add_argument('--band', type=int, default=0, help='frequency band shown in the group plot')
-    parser.add_argument('--sensor', type=int, default=0)
-    parser.add_argument('--index', type=int, default=500, help='test window of the forecast plot')
     parser.add_argument('--max_sensors', type=int, default=60)
     parser.add_argument('--ckpt_dir', default=os.path.join(ROOT, 'checkpoints'))
     parser.add_argument('--out', default=os.path.join(ROOT, 'figures'))
@@ -169,14 +156,10 @@ def main():
         runner.VARIANTS[opt.sparc_variant] = (runner.VARIANTS['APCM-VC4'] +
                                               ' --init_from auto --freeze_base_epochs 3 --base_lr_scale 1.0')
 
-    gtr, args = load_model(opt.dataset, opt.gtr_variant, opt.pred_len, opt.seed, opt.ckpt_dir)
+    sparc, args = load_model(opt.dataset, opt.sparc_variant, opt.group_pred_len,
+                             opt.seed, opt.ckpt_dir)
     fig_corr(args, opt.dataset, opt.out, opt.max_sensors)
-    sparc, _ = load_model(opt.dataset, opt.sparc_variant, opt.pred_len, opt.seed, opt.ckpt_dir)
-    fig_pred(gtr, sparc, args, opt.dataset, opt.out, opt.index, opt.sensor)
-    sparc_g, args_g = load_model(opt.dataset, opt.sparc_variant, opt.group_pred_len,
-                                 opt.seed, opt.ckpt_dir)
-    fig_groups(sparc_g, args_g, opt.dataset, opt.out, opt.band, opt.max_sensors)
-
+    fig_groups(sparc, args, opt.dataset, opt.out, opt.band, opt.max_sensors)
 
 if __name__ == '__main__':
     main()
