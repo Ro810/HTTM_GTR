@@ -72,6 +72,9 @@ parser.add_argument('--apcm_mix_time', type=int, default=0,
                     help='GTRAPCM channel-time grouping: 0 = plain APCM (per-patch groups); '
                          '1 = CT-APCM, window-wide groups replace the per-patch ones; '
                          '2 = CT-APCM hybrid, plain APCM plus a zero-initialized window-wide branch')
+parser.add_argument('--host_apcm', type=int, default=0,
+                    help='1: add the --apcm_* channel-mixing branch to a GTR host '
+                         '(GTRDLinear, GTRPatchTST, GTRiTransformer)')
 parser.add_argument('--apcm_components', type=int, default=0,
                     help='GTRAPCM component-level mixing: 0 = off; M > 0 = split every channel '
                          'into M frequency bands and mix the band signals; -1 = automatic, '

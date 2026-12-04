@@ -3,6 +3,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
 
+from models.GTRAPCM import build_branch
+
 
 class GTR(nn.Module):
     def __init__(self, d_series, period_len=24):
@@ -100,6 +102,10 @@ class Model(nn.Module):
         self.enc_in = configs.enc_in
         self.Q = torch.nn.Parameter(torch.zeros(self.cycle_len, self.enc_in), requires_grad=True)
         self.GTR = GTR(d_series=self.seq_len)
+        # Optional channel-mixing branch, built last so the seeded host
+        # initialization is unchanged; its decoder starts at zero, so the host
+        # output is unchanged until the branch is trained.
+        self.APCM = build_branch(configs, self.enc_in, self.seq_len) if getattr(configs, 'host_apcm', 0) else None
 
     def forward(self, x, cycle_index):
 
@@ -109,6 +115,8 @@ class Model(nn.Module):
         query_input = self.Q[gather_index].permute(0, 2, 1)  # (b, c, s)
         global_information = self.GTR(x_input, query_input)
         x = x + global_information.permute(0, 2, 1)
+        if self.APCM is not None:
+            x = x + self.APCM(x.permute(0, 2, 1)).permute(0, 2, 1)
 
         # x: [Batch, Input length, Channel]
         seasonal_init, trend_init = self.decompsition(x)

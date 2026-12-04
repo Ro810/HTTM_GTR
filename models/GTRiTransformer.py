@@ -6,6 +6,8 @@ from layers.SelfAttention_Family import FullAttention, AttentionLayer
 from layers.Embed import DataEmbedding_inverted
 import numpy as np
 
+from models.GTRAPCM import build_branch
+
 
 class GTR(nn.Module):
     def __init__(self, d_series, period_len=24):
@@ -65,6 +67,10 @@ class Model(nn.Module):
         self.d_model = configs.d_model
         self.Q = torch.nn.Parameter(torch.zeros(self.cycle_len, self.enc_in), requires_grad=True)
         self.GTR = GTR(d_series=self.seq_len)
+        # Optional channel-mixing branch, built last so the seeded host
+        # initialization is unchanged; its decoder starts at zero, so the host
+        # output is unchanged until the branch is trained.
+        self.APCM = build_branch(configs, self.enc_in, self.seq_len) if getattr(configs, 'host_apcm', 0) else None
 
     def forecast(self, x_enc, cycle_index, x_mark_enc=None, x_dec=None, x_mark_dec=None):
         if self.use_norm:
@@ -85,6 +91,8 @@ class Model(nn.Module):
         query_input = self.Q[gather_index].permute(0, 2, 1)  # (b, c, s)
         global_information = self.GTR(x_enc, query_input)
         x_enc = x_enc + global_information
+        if self.APCM is not None:
+            x_enc = x_enc + self.APCM(x_enc)
         x_enc = x_enc.permute(0, 2, 1)
 
         # Embedding

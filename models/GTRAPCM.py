@@ -211,6 +211,7 @@ class AdaptivePartialChannelMixer(nn.Module):
         scores = scores / self.temperature
         # Each token reads from the latent groups it most closely matches.
         latent_for_channel = F.softmax(scores, dim=-1)  # normalize over groups
+        self.last_latent_for_channel = latent_for_channel.detach()  # read weights, for plots
         if window:
             flat = scores.reshape(batch, num_patches * channels, -1)
             channel_to_latent = F.softmax(flat, dim=1).view_as(scores)
@@ -282,6 +283,29 @@ class AdaptivePartialChannelMixer(nn.Module):
         return correction
 
 
+def build_branch(configs, channels, seq_len):
+    """Channel-mixing branch configured by the --apcm_* flags.
+
+    Shared by GTR-APCM and by the other GTR hosts (DLinear, PatchTST,
+    iTransformer) so every host gets the identical correction module.
+    """
+    patch_len = getattr(configs, 'apcm_patch_len', 16)
+    return AdaptivePartialChannelMixer(
+        patch_len=patch_len,
+        hidden_dim=getattr(configs, 'apcm_dim', 32),
+        num_latents=getattr(configs, 'apcm_latents', 8),
+        dropout=getattr(configs, 'apcm_dropout', 0.1),
+        temperature=getattr(configs, 'apcm_temperature', 0.2),
+        spectral=bool(getattr(configs, 'apcm_spectral', 1)),
+        num_channels=channels if getattr(configs, 'apcm_node_emb', 0) else 0,
+        mix_time=int(getattr(configs, 'apcm_mix_time', 0)),
+        num_patches=-(-seq_len // patch_len),
+        num_components=resolve_components(
+            int(getattr(configs, 'apcm_components', 0)), channels),
+        seq_len=seq_len,
+    )
+
+
 class Model(nn.Module):
     """Original GTR backbone plus a baseline-preserving APCM correction."""
 
@@ -317,21 +341,7 @@ class Model(nn.Module):
 
         # Construct APCM last so it cannot perturb the seeded initialization of
         # the original GTR parameters above.
-        apcm_patch_len = getattr(configs, 'apcm_patch_len', 16)
-        self.APCM = AdaptivePartialChannelMixer(
-            patch_len=apcm_patch_len,
-            hidden_dim=getattr(configs, 'apcm_dim', 32),
-            num_latents=getattr(configs, 'apcm_latents', 8),
-            dropout=getattr(configs, 'apcm_dropout', 0.1),
-            temperature=getattr(configs, 'apcm_temperature', 0.2),
-            spectral=bool(getattr(configs, 'apcm_spectral', 1)),
-            num_channels=self.enc_in if getattr(configs, 'apcm_node_emb', 0) else 0,
-            mix_time=int(getattr(configs, 'apcm_mix_time', 0)),
-            num_patches=-(-self.seq_len // apcm_patch_len),
-            num_components=resolve_components(
-                int(getattr(configs, 'apcm_components', 0)), self.enc_in),
-            seq_len=self.seq_len,
-        )
+        self.APCM = build_branch(configs, self.enc_in, self.seq_len)
 
         # Optional channel identity in the forecasting head (APCM-CE).  GTR
         # shares one MLP across all channels, so two sensors with the same

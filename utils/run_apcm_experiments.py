@@ -155,6 +155,57 @@ for _tag, _scale in (('WS3', '0.3'), ('WS5', '0.5')):
         VARIANTS['APCM-VC4-FD5L1'] +
         ' --init_from auto --freeze_base_epochs 3 --base_lr_scale ' + _scale)
 
+# Other GTR hosts (the plug-and-play study of the GTR paper, Table 3): each
+# host with the GTR module (H-*) and the same host plus the uniform four-band
+# channel-mixing branch, warm-started from the trained H-* checkpoint with the
+# base frozen 3 epochs and then trained at the full rate (H-*-SPARC).  Both
+# use the MSE loss.  Host settings follow scripts/Ablation/GTR*.sh.
+HOST_ARGS = '--e_layers 3 --d_model 512 --d_ff 512'
+HOST_LR = {
+    ('GTRDLinear', 'PEMS03'): '0.005', ('GTRDLinear', 'PEMS04'): '0.001',
+    ('GTRiTransformer', 'PEMS03'): '0.001', ('GTRiTransformer', 'PEMS04'): '0.001',
+    ('GTRPatchTST', 'PEMS03'): '0.0003', ('GTRPatchTST', 'PEMS04'): '0.0003',
+}
+WARM_BASES = {}
+for _host in ('DLinear', 'iTransformer', 'PatchTST'):
+    _name = 'H-' + _host
+    VARIANTS[_name] = '--model GTR{} {}'.format(_host, HOST_ARGS)
+    VARIANTS[_name + '-SPARC'] = (
+        VARIANTS[_name] + ' --host_apcm 1 --apcm_patch_len 16 --apcm_dim 32 '
+        '--apcm_latents 8 --apcm_dropout 0.1 --apcm_temperature 0.2 --apcm_spectral 1 '
+        '--apcm_components 4 --init_from auto --freeze_base_epochs 3 --base_lr_scale 1.0')
+    WARM_BASES[_name + '-SPARC'] = _name
+
+# Look-back study (the GTR paper, Figure 3): GTR and GTR-SPARC (MSE loss,
+# warm-started from the GTR of the same look-back) with shorter windows.
+# --seq_len is appended after the default 96, so argparse keeps it.
+for _len in (12, 24, 48):
+    _gtr = 'GTR-T{}'.format(_len)
+    VARIANTS[_gtr] = '--model GTR --seq_len {}'.format(_len)
+    VARIANTS['SPARC-T{}'.format(_len)] = (
+        VARIANTS['APCM-VC4'] + ' --seq_len {} --init_from auto '
+        '--freeze_base_epochs 3 --base_lr_scale 1.0'.format(_len))
+    WARM_BASES['SPARC-T{}'.format(_len)] = _gtr
+
+
+def seq_len_of(variant):
+    """Look-back length of a variant (96 unless it sets --seq_len)."""
+    found = re.findall(r'--seq_len (\d+)', VARIANTS[variant])
+    return int(found[-1]) if found else 96
+
+
+def warm_base(variant):
+    """Variant whose trained checkpoint a warm-started variant loads."""
+    return WARM_BASES.get(variant, WARM_BASE)
+
+
+def host_flags(dataset, variant):
+    """Host learning rate for this dataset (appended last, so it wins)."""
+    model = re.search(r'--model (\S+)', VARIANTS[variant]).group(1)
+    rate = HOST_LR.get((model, dataset))
+    return ' --learning_rate ' + rate if rate else ''
+
+
 # Evaluation protocol.  'v2' is the original shuffled validation loader;
 # 'v3' (--val_fixed) evaluates validation in a fixed order without dropping
 # the last batch.  v3 runs use their own checkpoint prefix and output folder,
@@ -183,9 +234,9 @@ def checkpoint_path(dataset, horizon, variant, seed):
     """Checkpoint written by run.py for one job, relative to ROOT."""
     cfg = DATA[dataset]
     model = re.search(r'--model (\S+)', VARIANTS[variant]).group(1)
-    setting = '{}_{}_{}_{}_ftM_sl96_pl{}_cycle{}_seed{}'.format(
+    setting = '{}_{}_{}_{}_ftM_sl{}_pl{}_cycle{}_seed{}'.format(
         PROTOCOL['prefix'], job_key(dataset, horizon, variant, seed), model, cfg['data'],
-        horizon, cfg['cycle'], seed)
+        seq_len_of(variant), horizon, cfg['cycle'], seed)
     return os.path.join('checkpoints', setting, 'checkpoint.pth')
 
 
@@ -263,9 +314,9 @@ def build_jobs(stage, only, variants, seeds=None, pred_lens=None):
 def run_one(dataset, horizon, variant, seed, threads):
     cfg = DATA[dataset]
     key = job_key(dataset, horizon, variant, seed)
-    model_args = VARIANTS[variant]
+    model_args = VARIANTS[variant] + host_flags(dataset, variant)
     if needs_warm_base(variant):
-        base = checkpoint_path(dataset, horizon, WARM_BASE, seed)
+        base = checkpoint_path(dataset, horizon, warm_base(variant), seed)
         if not os.path.exists(os.path.join(ROOT, base)):
             raise FileNotFoundError(base)
         model_args = model_args.replace('--init_from auto', '--init_from ' + base.replace(os.sep, '/'))
@@ -337,20 +388,21 @@ def main():
     for index, job in enumerate(jobs, 1):
         dataset, horizon, variant, seed = job
         if needs_warm_base(variant) and not os.path.exists(
-                os.path.join(ROOT, checkpoint_path(dataset, horizon, WARM_BASE, seed))):
+                os.path.join(ROOT, checkpoint_path(dataset, horizon, warm_base(variant), seed))):
             # The warm start needs the trained baseline checkpoint: train it
             # first.  A retrain may differ slightly from an earlier recorded
             # run, so it is recorded under its own key; the paired comparison
             # must use the baseline the warm start actually loaded.
+            base_variant = warm_base(variant)
             print('[{}/{}] training missing {} checkpoint first'.format(
-                index, len(jobs), WARM_BASE), flush=True)
-            base_key, base_result = run_one(dataset, horizon, WARM_BASE, seed, args.threads)
+                index, len(jobs), base_variant), flush=True)
+            base_key, base_result = run_one(dataset, horizon, base_variant, seed, args.threads)
             if base_result is None:
                 print('[{}/{}] FAILED {} (see log)'.format(index, len(jobs), base_key), flush=True)
                 continue
             if base_key in done:
                 base_result['key'] = base_key + '_ckpt'
-                base_result['variant'] = WARM_BASE + '-ckpt'
+                base_result['variant'] = base_variant + '-ckpt'
             record(base_result)
         key, result = run_one(*job, args.threads)
         if result is None:
