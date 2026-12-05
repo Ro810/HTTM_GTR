@@ -164,10 +164,9 @@ HOST_ARGS = '--e_layers 3 --d_model 512 --d_ff 512'
 HOST_LR = {
     ('GTRDLinear', 'PEMS03'): '0.005', ('GTRDLinear', 'PEMS04'): '0.001',
     ('GTRiTransformer', 'PEMS03'): '0.001', ('GTRiTransformer', 'PEMS04'): '0.001',
-    ('GTRPatchTST', 'PEMS03'): '0.0003', ('GTRPatchTST', 'PEMS04'): '0.0003',
 }
 WARM_BASES = {}
-for _host in ('DLinear', 'iTransformer', 'PatchTST'):
+for _host in ('DLinear', 'iTransformer'):
     _name = 'H-' + _host
     VARIANTS[_name] = '--model GTR{} {}'.format(_host, HOST_ARGS)
     VARIANTS[_name + '-SPARC'] = (
@@ -314,11 +313,22 @@ def run_one(dataset, horizon, variant, seed, threads):
     env = dict(os.environ, OMP_NUM_THREADS=str(threads),
                MKL_NUM_THREADS=str(threads), PYTHONIOENCODING='utf-8')
     started = time.time()
-    process = subprocess.run([sys.executable] + args.split(), cwd=ROOT, env=env,
-                             capture_output=True, text=True, encoding='utf-8')
-    output = process.stdout + process.stderr
+    # Stream the run into its log and echo epoch lines, so a long job shows
+    # progress while it runs instead of only when it ends.
+    lines = []
     with open(os.path.join(LOG, key + '.log'), 'w', encoding='utf-8') as handle:
-        handle.write(args + '\n' + output)
+        handle.write(args + '\n')
+        process = subprocess.Popen([sys.executable] + args.split(), cwd=ROOT, env=env,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   text=True, encoding='utf-8')
+        for line in process.stdout:
+            lines.append(line)
+            handle.write(line)
+            handle.flush()
+            if line.startswith(('Epoch:', 'Warm start', 'Using GPU', 'Use GPU', 'Use CPU')):
+                print('  {} | {}'.format(key, line.rstrip()), flush=True)
+        process.wait()
+    output = ''.join(lines)
 
     parsed = parse_run_output(output)
     if process.returncode != 0 or parsed is None:

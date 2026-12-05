@@ -286,8 +286,8 @@ class AdaptivePartialChannelMixer(nn.Module):
 def build_branch(configs, channels, seq_len):
     """Channel-mixing branch configured by the --apcm_* flags.
 
-    Shared by GTR-APCM and by the other GTR hosts (DLinear, PatchTST,
-    iTransformer) so every host gets the identical correction module.
+    Shared by GTR-APCM and by the other GTR hosts (DLinear, iTransformer)
+    so every host gets the identical correction module.
     """
     patch_len = getattr(configs, 'apcm_patch_len', 16)
     return AdaptivePartialChannelMixer(

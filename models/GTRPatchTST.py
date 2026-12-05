@@ -10,7 +10,6 @@ import numpy as np
 
 from layers.PatchTST_backbone import PatchTST_backbone
 from layers.PatchTST_layers import series_decomp
-from models.GTRAPCM import build_branch
 
 
 class GTR(nn.Module):
@@ -107,10 +106,6 @@ class Model(nn.Module):
         self.seq_len = configs.seq_len
         self.Q = torch.nn.Parameter(torch.zeros(self.cycle_len, self.enc_in), requires_grad=True)
         self.GTR = GTR(d_series=self.seq_len)
-        # Optional channel-mixing branch, built last so the seeded host
-        # initialization is unchanged; its decoder starts at zero, so the host
-        # output is unchanged until the branch is trained.
-        self.APCM = build_branch(configs, self.enc_in, self.seq_len) if getattr(configs, 'host_apcm', 0) else None
     
     
     def forward(self, x, cycle_index):           # x: [Batch, Input length, Channel]
@@ -121,8 +116,6 @@ class Model(nn.Module):
         query_input = self.Q[gather_index].permute(0, 2, 1)  # (b, c, s)
         global_information = self.GTR(x_input, query_input)
         x = x + global_information.permute(0, 2, 1)
-        if self.APCM is not None:
-            x = x + self.APCM(x.permute(0, 2, 1)).permute(0, 2, 1)
 
         if self.decomposition:
             res_init, trend_init = self.decomp_module(x)
